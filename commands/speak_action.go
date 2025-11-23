@@ -36,11 +36,26 @@ func NewMainSpeakAction(container di.Container) func(cCtx *cli.Context) error {
 		}
 		defer depService.DestroyEnvironment()
 
-		logger := do.MustInvoke[*logging.Logger](injector)
-		cfg := do.MustInvoke[config.Config](injector)
-		voiceService := do.MustInvoke[voice.Service](injector)
-		textToSpeech := do.MustInvoke[tts.TextToSpeech](injector)
-		audioService := do.MustInvoke[audio.Service](injector)
+		logger, err := do.Invoke[*logging.Logger](injector)
+		if err != nil {
+			return fmt.Errorf("failed to initialize logger: %w", err)
+		}
+		cfg, err := do.Invoke[config.Config](injector)
+		if err != nil {
+			return fmt.Errorf("failed to initialize config: %w", err)
+		}
+		voiceService, err := do.Invoke[voice.Service](injector)
+		if err != nil {
+			return fmt.Errorf("failed to initialize voice service: %w", err)
+		}
+		textToSpeech, err := do.Invoke[tts.TextToSpeech](injector)
+		if err != nil {
+			return fmt.Errorf("failed to initialize TTS service: %w", err)
+		}
+		audioService, err := do.Invoke[audio.Service](injector)
+		if err != nil {
+			return fmt.Errorf("failed to initialize audio service: %w", err)
+		}
 
 		speakCmd := NewSpeakCommand(logger, cfg, voiceService, textToSpeech, audioService)
 		return speakCmd.Run(cCtx)

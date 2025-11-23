@@ -10,7 +10,8 @@
       "mcp__brain__get_memory",
       "Bash(knot task update-state:*)",
       "Bash(gofmt:*)",
-      "Bash(/usr/local/go/bin/go build:*)"
+      "Bash(/usr/local/go/bin/go build:*)",
+      "mcp__brain__create_memory_relationship"
     ],
     "deny": [],
     "ask": []

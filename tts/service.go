@@ -113,8 +113,31 @@ func NewTextToSpeech(injector do.Injector) (TextToSpeech, error) {
 	logger := do.MustInvoke[*logging.Logger](injector)
 	config := do.MustInvoke[config.Config](injector)
 
+	// Validate ONNX directory and required files
+	onnxDir := config.GetOnnxDir()
+	if _, err := os.Stat(onnxDir); os.IsNotExist(err) {
+		return nil, fmt.Errorf("ONNX directory not found: %s. Please ensure the ONNX models are properly installed", onnxDir)
+	}
+
+	// Check for required model files
+	requiredFiles := []string{
+		"tts.json",
+		"duration_predictor.onnx",
+		"text_encoder.onnx",
+		"vector_estimator.onnx",
+		"vocoder.onnx",
+		"unicode_indexer.json",
+	}
+
+	for _, file := range requiredFiles {
+		filePath := filepath.Join(onnxDir, file)
+		if _, err := os.Stat(filePath); os.IsNotExist(err) {
+			return nil, fmt.Errorf("required ONNX file not found: %s. Please ensure all model files are installed", filePath)
+		}
+	}
+
 	// Load TTS configuration
-	cfgPath := filepath.Join(config.GetOnnxDir(), "tts.json")
+	cfgPath := filepath.Join(onnxDir, "tts.json")
 	data, err := os.ReadFile(cfgPath)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read TTS config: %w", err)
@@ -243,28 +266,42 @@ func (tts *textToSpeech) sampleNoisyLatent(durOnnx []float32) ([][][]float64, []
 	return noisyLatent, latentMask
 }
 
-func (tts *textToSpeech) _infer(textList []string, style voice.Style, totalStep int, speed float32) ([]float32, []float32, error) {
-	bsz := len(textList)
-
-	// Process text
+// processTextInputs processes text inputs and returns text IDs and masks with their tensor shapes
+// Knot Task: 5d1616bd-6bc0-4e07-ad6f-0a14f1768ea5
+func (tts *textToSpeech) processTextInputs(textList []string) ([][]int64, [][][]float64, []int64, []int64, error) {
 	textIDs, textMask := tts.textProcessor.Call(textList)
+
+	if len(textIDs) == 0 {
+		// Handle empty text list case
+		return nil, nil, nil, nil, fmt.Errorf("empty text input")
+	}
+
+	bsz := len(textList)
 	textIDsShape := []int64{int64(bsz), int64(len(textIDs[0]))}
 	textMaskShape := []int64{int64(bsz), 1, int64(len(textMask[0][0]))}
 
+	return textIDs, textMask, textIDsShape, textMaskShape, nil
+}
+
+// predictDuration runs duration prediction and applies speed factor
+// Knot Task: eb5dc27b-1a75-4047-b3ff-e53ab52ca7b7
+func (tts *textToSpeech) predictDuration(textIDs [][]int64, textMask [][][]float64, textIDsShape, textMaskShape []int64, style voice.Style, speed float32) ([]float32, error) {
+	// Create tensors for duration prediction
 	textIDsTensor := IntArrayToTensor(textIDs, textIDsShape)
 	defer textIDsTensor.Destroy()
 	textMaskTensor := ArrayToTensor(textMask, textMaskShape)
 	defer textMaskTensor.Destroy()
 
-	// Predict duration
+	// Run duration prediction
 	dpOutputs := []ort.Value{nil}
 	err := tts.dpOrt.Run(
 		[]ort.Value{textIDsTensor, style.GetDpTensor(), textMaskTensor},
 		dpOutputs,
 	)
 	if err != nil {
-		return nil, nil, fmt.Errorf("failed to run duration predictor: %w", err)
+		return nil, fmt.Errorf("failed to run duration predictor: %w", err)
 	}
+
 	durTensor := dpOutputs[0].(*ort.Tensor[float32])
 	defer durTensor.Destroy()
 	durOnnx := durTensor.GetData()
@@ -274,63 +311,89 @@ func (tts *textToSpeech) _infer(textList []string, style voice.Style, totalStep 
 		durOnnx[i] /= speed
 	}
 
-	// Encode text
-	textIDsTensor2 := IntArrayToTensor(textIDs, textIDsShape)
-	defer textIDsTensor2.Destroy()
+	return durOnnx, nil
+}
+
+// encodeText runs text encoding using the text encoder ONNX model
+// Knot Task: 855ea314-a467-47a3-a6d4-c4d2aa3c72f7
+func (tts *textToSpeech) encodeText(textIDs [][]int64, textMask [][][]float64, textIDsShape, textMaskShape []int64, style voice.Style) (*ort.Tensor[float32], error) {
+	// Create tensors for text encoding
+	textIDsTensor := IntArrayToTensor(textIDs, textIDsShape)
+	defer textIDsTensor.Destroy()
+	textMaskTensor := ArrayToTensor(textMask, textMaskShape)
+	defer textMaskTensor.Destroy()
+
+	// Run text encoding
 	textEncOutputs := []ort.Value{nil}
-	err = tts.textEncOrt.Run(
-		[]ort.Value{textIDsTensor2, style.GetTtlTensor(), textMaskTensor},
+	err := tts.textEncOrt.Run(
+		[]ort.Value{textIDsTensor, style.GetTtlTensor(), textMaskTensor},
 		textEncOutputs,
 	)
 	if err != nil {
-		return nil, nil, fmt.Errorf("failed to run text encoder: %w", err)
+		return nil, fmt.Errorf("failed to run text encoder: %w", err)
 	}
+
 	textEmbTensor := textEncOutputs[0].(*ort.Tensor[float32])
-	defer textEmbTensor.Destroy()
+	return textEmbTensor, nil
+}
 
-	// Sample noisy latent
-	xt, latentMask := tts.sampleNoisyLatent(durOnnx)
-	latentShape := []int64{int64(bsz), int64(len(xt[0])), int64(len(xt[0][0]))}
-	latentMaskShape := []int64{int64(bsz), 1, int64(len(latentMask[0][0]))}
+// performDenoising runs the iterative denoising process on the latent representation
+// Knot Task: 5967cf5f-e3b5-4e0a-8b11-cf1bba403d69
+func (tts *textToSpeech) performDenoising(xt [][][]float64, latentMask [][][]float64, latentShape, latentMaskShape []int64, textMask [][][]float64, textMaskShape []int64, textEmbTensor *ort.Tensor[float32], style voice.Style, totalStep int) error {
+	bsz := len(xt)
+	scalarShape := []int64{int64(bsz)}
 
-	// Prepare constant arrays
+	// Prepare constant total step tensor
 	totalStepArray := make([]float32, bsz)
 	for b := 0; b < bsz; b++ {
 		totalStepArray[b] = float32(totalStep)
 	}
-	scalarShape := []int64{int64(bsz)}
-
-	totalStepTensor, _ := ort.NewTensor(scalarShape, totalStepArray)
+	totalStepTensor, err := ort.NewTensor(scalarShape, totalStepArray)
+	if err != nil {
+		return fmt.Errorf("failed to create total step tensor: %w", err)
+	}
 	defer totalStepTensor.Destroy()
 
 	// Denoising loop
 	for step := 0; step < totalStep; step++ {
+		// Prepare current step tensor
 		currentStepArray := make([]float32, bsz)
 		for b := 0; b < bsz; b++ {
 			currentStepArray[b] = float32(step)
 		}
 
-		currentStepTensor, _ := ort.NewTensor(scalarShape, currentStepArray)
+		currentStepTensor, err := ort.NewTensor(scalarShape, currentStepArray)
+		if err != nil {
+			return fmt.Errorf("failed to create current step tensor: %w", err)
+		}
+
+		// Create input tensors for this step
 		noisyLatentTensor := ArrayToTensor(xt, latentShape)
 		latentMaskTensor := ArrayToTensor(latentMask, latentMaskShape)
-		textMaskTensor2 := ArrayToTensor(textMask, textMaskShape)
+		textMaskTensor := ArrayToTensor(textMask, textMaskShape)
 
+		// Run vector estimation
 		vectorEstOutputs := []ort.Value{nil}
 		err = tts.vectorEstOrt.Run(
 			[]ort.Value{
-				noisyLatentTensor, textEmbTensor, style.GetTtlTensor(), latentMaskTensor, textMaskTensor2,
+				noisyLatentTensor, textEmbTensor, style.GetTtlTensor(), latentMaskTensor, textMaskTensor,
 				currentStepTensor, totalStepTensor,
 			},
 			vectorEstOutputs,
 		)
 		if err != nil {
-			return nil, nil, fmt.Errorf("failed to run vector estimator: %w", err)
+			// Cleanup tensors on error
+			currentStepTensor.Destroy()
+			noisyLatentTensor.Destroy()
+			latentMaskTensor.Destroy()
+			textMaskTensor.Destroy()
+			return fmt.Errorf("failed to run vector estimator: %w", err)
 		}
 
 		denoisedTensor := vectorEstOutputs[0].(*ort.Tensor[float32])
 		denoisedData := denoisedTensor.GetData()
 
-		// Update latent
+		// Update latent with denoised data
 		idx := 0
 		for b := 0; b < bsz; b++ {
 			for d := 0; d < len(xt[b]); d++ {
@@ -341,29 +404,79 @@ func (tts *textToSpeech) _infer(textList []string, style voice.Style, totalStep 
 			}
 		}
 
+		// Cleanup tensors for this iteration
+		currentStepTensor.Destroy()
 		noisyLatentTensor.Destroy()
 		latentMaskTensor.Destroy()
-		textMaskTensor2.Destroy()
-		currentStepTensor.Destroy()
+		textMaskTensor.Destroy()
 		denoisedTensor.Destroy()
 	}
 
-	// Generate waveform
+	return nil
+}
+
+// generateWaveform runs the vocoder to generate audio waveform from latents
+// Knot Task: a24fad76-10b8-4477-8ca9-8c6dbe7b41e7
+func (tts *textToSpeech) generateWaveform(xt [][][]float64, latentShape []int64) ([]float32, error) {
+	// Create tensor from final latent representation
 	finalLatentTensor := ArrayToTensor(xt, latentShape)
 	defer finalLatentTensor.Destroy()
 
+	// Run vocoder to generate waveform
 	vocoderOutputs := []ort.Value{nil}
-	err = tts.vocoderOrt.Run(
+	err := tts.vocoderOrt.Run(
 		[]ort.Value{finalLatentTensor},
 		vocoderOutputs,
 	)
 	if err != nil {
-		return nil, nil, fmt.Errorf("failed to run vocoder: %w", err)
+		return nil, fmt.Errorf("failed to run vocoder: %w", err)
 	}
 
 	wavBatchTensor := vocoderOutputs[0].(*ort.Tensor[float32])
 	defer wavBatchTensor.Destroy()
 	wav := wavBatchTensor.GetData()
+
+	return wav, nil
+}
+
+func (tts *textToSpeech) _infer(textList []string, style voice.Style, totalStep int, speed float32) ([]float32, []float32, error) {
+	// Process text inputs
+	textIDs, textMask, textIDsShape, textMaskShape, err := tts.processTextInputs(textList)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to process text inputs: %w", err)
+	}
+
+	// Predict duration
+	durOnnx, err := tts.predictDuration(textIDs, textMask, textIDsShape, textMaskShape, style, speed)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to predict duration: %w", err)
+	}
+
+	// Encode text
+	textEmbTensor, err := tts.encodeText(textIDs, textMask, textIDsShape, textMaskShape, style)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to encode text: %w", err)
+	}
+	defer textEmbTensor.Destroy()
+
+	bsz := len(textList)
+
+	// Sample noisy latent
+	xt, latentMask := tts.sampleNoisyLatent(durOnnx)
+	latentShape := []int64{int64(bsz), int64(len(xt[0])), int64(len(xt[0][0]))}
+	latentMaskShape := []int64{int64(bsz), 1, int64(len(latentMask[0][0]))}
+
+	// Perform denoising
+	err = tts.performDenoising(xt, latentMask, latentShape, latentMaskShape, textMask, textMaskShape, textEmbTensor, style, totalStep)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to perform denoising: %w", err)
+	}
+
+	// Generate waveform
+	wav, err := tts.generateWaveform(xt, latentShape)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to generate waveform: %w", err)
+	}
 
 	return wav, durOnnx, nil
 }

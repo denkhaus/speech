@@ -61,7 +61,7 @@ func main() {
 			},
 			&cli.StringFlag{
 				Name:    "log-level",
-				Value:   "info", // Sane default
+				Value:   "warn", // Sane default
 				Usage:   "Log level (debug, info, warn, error)",
 				EnvVars: []string{"SPEECH_LOG_LEVEL"},
 			},
