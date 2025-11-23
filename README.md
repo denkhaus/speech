@@ -7,7 +7,7 @@ Based on [supertone-inc/supertonic](https://github.com/supertone-inc/supertonic.
 ## Installation
 
 ```bash
-go install ./cmd/speech
+go install github.com/denkhaus/speech/cmd/speech@latest
 ```
 
 ## Core Commands
