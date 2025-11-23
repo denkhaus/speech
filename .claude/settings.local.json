@@ -1,0 +1,18 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(/usr/local/go/bin/go test:*)",
+      "mcp__brain__store_memory",
+      "Bash(knot project create:*)",
+      "Bash(knot project select:*)",
+      "Bash(knot task create:*)",
+      "Bash(knot actionable)",
+      "mcp__brain__get_memory",
+      "Bash(knot task update-state:*)",
+      "Bash(gofmt:*)",
+      "Bash(/usr/local/go/bin/go build:*)"
+    ],
+    "deny": [],
+    "ask": []
+  }
+}

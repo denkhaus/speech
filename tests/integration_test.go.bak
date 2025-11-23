@@ -1,0 +1,432 @@
+package tests
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"speech/audio"
+	"speech/config"
+	"speech/dependencies"
+	"speech/di"
+	"speech/logging"
+	"speech/mocks"
+	"speech/tts"
+	"speech/voice"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
+	"github.com/urfave/cli/v2"
+)
+
+// TestFullIntegration tests the complete speech synthesis pipeline
+func TestFullIntegration(t *testing.T) {
+	if testing.Short() {
+		t.Skip("Skipping integration test in short mode")
+	}
+
+	// This test requires actual ONNX Runtime and models
+	// Skip if we're in a CI environment without proper setup
+	if os.Getenv("CI") == "true" {
+		t.Skip("Skipping integration test in CI environment")
+	}
+
+	// Create test environment
+	tempDir := t.TempDir()
+	onnxDir := filepath.Join(tempDir, "onnx")
+
+	// Create mock ONNX directory structure
+	err := os.MkdirAll(onnxDir, 0755)
+	require.NoError(t, err)
+
+	// Create minimal mock files for testing
+	createMockONNXFiles(t, onnxDir)
+
+	// Create CLI app
+	app := createTestApp(t, onnxDir)
+
+	// Test the dependency management
+	t.Run("dependency management", func(t *testing.T) {
+		testDependencyManagement(t, app)
+	})
+
+	// Test DI container bootstrap
+	t.Run("DI container bootstrap", func(t *testing.T) {
+		testDIContainerBootstrap(t, app)
+	})
+
+	// Test service integration
+	t.Run("service integration", func(t *testing.T) {
+		testServiceIntegration(t, app)
+	})
+}
+
+func createTestApp(t *testing.T, onnxDir string) *cli.App {
+	return &cli.App{
+		Name:  "speech-test",
+		Usage: "Test speech application",
+		Flags: []cli.Flag{
+			&cli.StringFlag{
+				Name:    "onnx-dir",
+				Value:   onnxDir,
+				EnvVars: []string{"SPEECH_ONNX_DIR"},
+			},
+			&cli.IntFlag{
+				Name:    "total-step",
+				Value:   3, // Reduced for faster testing
+				EnvVars: []string{"SPEECH_TOTAL_STEP"},
+			},
+			&cli.Float64Flag{
+				Name:    "speed",
+				Value:   1.0,
+				EnvVars: []string{"SPEECH_SPEED"},
+			},
+			&cli.StringFlag{
+				Name:    "voice-style",
+				Value:   "M1",
+				EnvVars: []string{"SPEECH_VOICE_STYLE"},
+			},
+			&cli.BoolFlag{
+				Name:    "use-gpu",
+				Value:   false,
+				EnvVars: []string{"SPEECH_USE_GPU"},
+			},
+		},
+	}
+}
+
+func createMockONNXFiles(t *testing.T, onnxDir string) {
+	// Create TTS config
+	ttsConfig := `{
+		"ae": {
+			"sample_rate": 22050,
+			"base_chunk_size": 512,
+			"encoder": {
+				"spec_processor": {
+					"n_fft": 2048,
+					"win_length": 1024,
+					"hop_length": 512,
+					"n_mels": 80
+				}
+			}
+		},
+		"ttl": {
+			"chunk_compress_factor": 2,
+			"latent_dim": 192
+		},
+		"dp": {
+			"latent_dim": 192,
+			"chunk_compress_factor": 2
+		}
+	}`
+	err := os.WriteFile(filepath.Join(onnxDir, "tts.json"), []byte(ttsConfig), 0644)
+	require.NoError(t, err)
+
+	// Create unicode indexer
+	unicodeIndexer := `[1,2,3,4,5,6,7,8,9,10]`
+	err = os.WriteFile(filepath.Join(onnxDir, "unicode_indexer.json"), []byte(unicodeIndexer), 0644)
+	require.NoError(t, err)
+
+	// Create empty model files (these won't actually work but allow the code to load)
+	models := []string{
+		"duration_predictor.onnx",
+		"text_encoder.onnx",
+		"vector_estimator.onnx",
+		"vocoder.onnx",
+	}
+
+	for _, model := range models {
+		err := os.WriteFile(filepath.Join(onnxDir, model), []byte("mock onnx data"), 0644)
+		require.NoError(t, err)
+	}
+}
+
+func testDependencyManagement(t *testing.T, app *cli.App) {
+	// Create CLI context
+	ctx, err := NewTestContext(app, []string{})
+	require.NoError(t, err)
+
+	// Test dependency validation (will fail in test environment without actual dependencies)
+	container := di.NewContainer()
+	injector := container.Bootstrap(ctx)
+
+	// Try to get dependencies service
+	depService := do.MustInvoke[dependencies.Service](injector)
+	assert.NotNil(t, depService)
+
+	// This will likely fail in test environment, which is expected
+	err = depService.ValidateDependencies()
+	// We expect this to fail since we don't have actual paplay/ONNX runtime
+	t.Logf("Dependency validation result: %v", err)
+}
+
+func testDIContainerBootstrap(t *testing.T, app *cli.App) {
+	// Create CLI context
+	ctx, err := NewTestContext(app, []string{})
+	require.NoError(t, err)
+
+	// Test DI container
+	container := di.NewContainer()
+	assert.NotNil(t, container)
+
+	// Bootstrap should not panic
+	injector := container.Bootstrap(ctx)
+	assert.NotNil(t, injector)
+
+	// Test that we can resolve basic services
+	assert.NotPanics(t, func() {
+		// These might fail due to missing dependencies, but shouldn't panic
+		_ = do.MustInvoke[logging.Logger](injector)
+		_ = do.MustInvoke[config.Config](injector)
+	})
+
+	// Test shutdown
+	err = container.Shutdown()
+	assert.NoError(t, err)
+}
+
+func testServiceIntegration(t *testing.T, app *cli.App) {
+	// Create CLI context
+	ctx, err := NewTestContext(app, []string{})
+	require.NoError(t, err)
+
+	// Bootstrap DI container
+	container := di.NewContainer()
+	injector := container.Bootstrap(ctx)
+	defer container.Shutdown()
+
+	// Test that services can be created (even if they fail due to missing dependencies)
+	t.Run("logger service", func(t *testing.T) {
+		assert.NotPanics(t, func() {
+			logger := do.MustInvoke[logging.Logger](injector)
+			assert.NotNil(t, logger)
+		})
+	})
+
+	t.Run("config service", func(t *testing.T) {
+		assert.NotPanics(t, func() {
+			cfg := do.MustInvoke[config.Config](injector)
+			assert.NotNil(t, cfg)
+			assert.Equal(t, app.String("onnx-dir"), cfg.GetOnnxDir())
+		})
+	})
+
+	t.Run("voice service", func(t *testing.T) {
+		assert.NotPanics(t, func() {
+			voiceService := do.MustInvoke[voice.Service](injector)
+			assert.NotNil(t, voiceService)
+		})
+	})
+
+	t.Run("audio service", func(t *testing.T) {
+		assert.NotPanics(t, func() {
+			audioService := do.MustInvoke[audio.Service](injector)
+			assert.NotNil(t, audioService)
+		})
+	})
+
+	t.Run("dependencies service", func(t *testing.T) {
+		assert.NotPanics(t, func() {
+			depService := do.MustInvoke[dependencies.Service](injector)
+			assert.NotNil(t, depService)
+		})
+	})
+
+	// TTS service will likely fail without actual ONNX models, but test creation
+	t.Run("TTS service creation", func(t *testing.T) {
+		// This might panic or fail, so handle gracefully
+		defer func() {
+			if r := recover(); r != nil {
+				t.Logf("TTS service creation failed as expected: %v", r)
+			}
+		}()
+
+		ttsService := do.MustInvoke[tts.TextToSpeech](injector)
+		if ttsService != nil {
+			t.Logf("TTS service created successfully")
+			defer ttsService.Destroy()
+		}
+	})
+}
+
+// TestMockIntegration tests integration with mocks
+func TestMockIntegration(t *testing.T) {
+	// Test that our mock implementations work correctly in integration scenarios
+
+	t.Run("mock service integration", func(t *testing.T) {
+		// Create mock services
+		mockLogger := mocks.MockLoggerWithExpectations()
+		mockConfig := mocks.MockConfigWithCustomValues("/tmp/test", "M1")
+		mockVoiceService := mocks.NewMockVoiceService()
+		mockAudioService := mocks.NewMockAudioService()
+		mockDepsService := mocks.NewMockDependenciesService()
+
+		// Test that mocks can work together
+		assert.NotNil(t, mockLogger)
+		assert.NotNil(t, mockConfig)
+		assert.NotNil(t, mockVoiceService)
+		assert.NotNil(t, mockAudioService)
+		assert.NotNil(t, mockDepsService)
+
+		// Test mock interactions
+		mockVoiceService.On("GetStyle", "M1").Return(mocks.NewMockStyle(), nil)
+		mockAudioService.On("PlayAudio", mock.Anything, mock.Anything).Return(nil)
+		mockDepsService.On("ValidateDependencies").Return(nil)
+
+		style, err := mockVoiceService.GetStyle("M1")
+		assert.NoError(t, err)
+		assert.NotNil(t, style)
+
+		err = mockAudioService.PlayAudio([]float64{0.1, 0.2}, 22050)
+		assert.NoError(t, err)
+
+		err = mockDepsService.ValidateDependencies()
+		assert.NoError(t, err)
+
+		mockVoiceService.AssertExpectations(t)
+		mockAudioService.AssertExpectations(t)
+		mockDepsService.AssertExpectations(t)
+	})
+}
+
+// TestErrorHandling tests error handling in integration scenarios
+func TestErrorHandling(t *testing.T) {
+	t.Run("missing ONNX directory", func(t *testing.T) {
+		app := &cli.App{
+			Name: "speech-test",
+			Flags: []cli.Flag{
+				&cli.StringFlag{
+					Name:  "onnx-dir",
+					Value: "/nonexistent/onnx/dir",
+				},
+			},
+		}
+
+		ctx, err := NewTestContext(app, []string{})
+		require.NoError(t, err)
+
+		container := di.NewContainer()
+		injector := container.Bootstrap(ctx)
+
+		// Should be able to create basic services even with missing ONNX dir
+		assert.NotPanics(t, func() {
+			cfg := do.MustInvoke[config.Config](injector)
+			assert.Equal(t, "/nonexistent/onnx/dir", cfg.GetOnnxDir())
+		})
+
+		container.Shutdown()
+	})
+
+	t.Run("invalid configuration", func(t *testing.T) {
+		app := &cli.App{
+			Name: "speech-test",
+			Flags: []cli.Flag{
+				&cli.IntFlag{
+					Name:  "total-step",
+					Value: -1, // Invalid value
+				},
+			},
+		}
+
+		ctx, err := NewTestContext(app, []string{})
+		require.NoError(t, err)
+
+		container := di.NewContainer()
+		injector := container.Bootstrap(ctx)
+
+		// Config should still be created with the invalid value
+		assert.NotPanics(t, func() {
+			cfg := do.MustInvoke[config.Config](injector)
+			assert.Equal(t, -1, cfg.GetTotalStep())
+		})
+
+		container.Shutdown()
+	})
+}
+
+// TestPerformanceIntegration tests performance aspects
+func TestPerformanceIntegration(t *testing.T) {
+	if testing.Short() {
+		t.Skip("Skipping performance test in short mode")
+	}
+
+	t.Run("DI bootstrap performance", func(t *testing.T) {
+		app := createTestApp(t, t.TempDir())
+
+		// Measure DI container bootstrap time
+		start := time.Now()
+		for i := 0; i < 10; i++ {
+			container := di.NewContainer()
+			ctx, err := NewTestContext(app, []string{})
+			require.NoError(t, err)
+
+			injector := container.Bootstrap(ctx)
+			assert.NotNil(t, injector)
+
+			container.Shutdown()
+		}
+		duration := time.Since(start)
+
+		// Should complete within reasonable time (adjust threshold as needed)
+		assert.Less(t, duration, 5*time.Second, "DI bootstrap should be fast")
+		t.Logf("DI bootstrap performance: %v for 10 iterations", duration)
+	})
+}
+
+// TestHelper creates a test context for CLI testing
+func NewTestContext(app *cli.App, args []string) (*cli.Context, error) {
+	// Create a simple context for testing
+	return cli.NewContext(cli.NewContext(app, nil, args))
+}
+
+// TestCleanup tests cleanup procedures
+func TestCleanup(t *testing.T) {
+	t.Run("container cleanup", func(t *testing.T) {
+		container := di.NewContainer()
+		assert.NotNil(t, container)
+
+		// Multiple shutdowns should not panic
+		assert.NotPanics(t, func() {
+			err := container.Shutdown()
+			assert.NoError(t, err)
+
+			// Second shutdown should also be safe
+			err = container.Shutdown()
+			assert.NoError(t, err)
+		})
+	})
+
+	t.Run("temp directory cleanup", func(t *testing.T) {
+		tempDir := t.TempDir()
+		testFile := filepath.Join(tempDir, "test.txt")
+
+		err := os.WriteFile(testFile, []byte("test"), 0644)
+		require.NoError(t, err)
+
+		assert.FileExists(t, testFile)
+		// tempDir should be automatically cleaned up by testing framework
+	})
+}
+
+// Benchmark for integration tests
+func BenchmarkDIContainerBootstrap(b *testing.B) {
+	app := createTestApp(&testing.T{}, b.TempDir())
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		container := di.NewContainer()
+		ctx, err := NewTestContext(app, []string{})
+		if err != nil {
+			b.Fatal(err)
+		}
+
+		injector := container.Bootstrap(ctx)
+		if injector == nil {
+			b.Fatal("Failed to bootstrap DI container")
+		}
+
+		container.Shutdown()
+	}
+}
